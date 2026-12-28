@@ -10,6 +10,7 @@ import json
 import re
 import sys
 from dataclasses import asdict, dataclass, field
+from html import unescape as _unescape_html
 from pathlib import Path
 
 EPUB_BASE = "http://epub.cnipa.gov.cn/"
@@ -44,6 +45,7 @@ def _html_fragment_to_plain(html_snippet: str) -> str:
     t = re.sub(r"<script[^>]*>.*?</script>", "", html_snippet, flags=re.I | re.DOTALL)
     t = re.sub(r"<style[^>]*>.*?</style>", "", t, flags=re.I | re.DOTALL)
     t = re.sub(r"<[^>]+>", " ", t)
+    t = _unescape_html(t)
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"\s*全部\s*$", "", t).strip()
     return t
@@ -281,6 +283,18 @@ def application_number_for_epub_query(value: str | None) -> str | None:
     return compact or None
 
 
+def publication_number_for_epub_query(value: str | None) -> str | None:
+    """公布站高级查询 ``#pn``：去掉 ``CN`` / ``ZL`` 前缀与空白，保留种类字母与 ``?`` / ``%``。
+
+    官方例为 ``102853527`` / ``102853527A`` / ``10285``，不含国别前缀。
+    不截短完整号，不自动包 ``%``。
+    """
+    text = re.sub(r"\s+", "", value or "")
+    if not text:
+        return None
+    return re.sub(r"^(?:CN|ZL)+", "", text, flags=re.IGNORECASE) or None
+
+
 def _split_people(value: str | None) -> list[str] | None:
     if not value:
         return None
@@ -460,7 +474,7 @@ def _parse_overview_card_layout(html: str) -> list[EpubSearchHit]:
             item_html,
             flags=re.IGNORECASE | re.DOTALL,
         )
-        title = re.sub(r"\s+", " ", tm.group(1)).strip() if tm else None
+        title = re.sub(r"\s+", " ", _unescape_html(tm.group(1))).strip() if tm else None
         lm = re.search(
             r'title="(https?://epub\.cnipa\.gov\.cn/patent/[^"]+)"',
             item_html,

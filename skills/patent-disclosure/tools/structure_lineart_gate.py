@@ -252,7 +252,8 @@ def build_jobs(brief: dict[str, Any], case_dir: Path) -> list[dict[str, Any]]:
                     "structure_lineart_compose.py; then inspect the composed figure "
                     "with a vision model and persist normalized part anchors plus nearby label "
                     "positions in structure_callout_anchors.yaml (set base_svg_path); then render SVG with "
-                    "structure_callout_overlay.py. After overlay, re-read the labeled figure "
+                    "structure_callout_overlay.py (it snaps leader ends to ink and pushes numbers "
+                    "outside the silhouette). After overlay, re-read the labeled figure "
                     "and verify each leader lands on the named part (not a neighbor); fix YAML "
                     "and re-overlay (max 2 rounds); do not regenerate contours to fix numbers. "
                     "CAD projections are material only, never disclosure lineart."
@@ -295,6 +296,15 @@ def run_check(case_dir: Path, *, enabled: bool) -> dict[str, Any]:
     structure = _load_data(struct_path)
     brief = _load_data(brief_path)
     errors = validate_brief(brief, case_dir, structure=structure)
+    plan = _load_data(plan_path) if plan_path else {}
+    try:
+        from check_source_parts import check_source_parts
+
+        for item in check_source_parts(case_dir, structure=structure, plan=plan, disclosure_text=None):
+            if item.level == "ERROR":
+                errors.append(f"{item.code}: {item.message}")
+    except Exception:
+        pass
     result["errors"] = errors
     result["brief_path"] = str(brief_path)
     result["structure_path"] = str(struct_path)

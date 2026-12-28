@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
 """公布站高级查询爬虫（patent-search 独立实现，不 import 交底 crawl）。
 
-分页策略：
-1. 提交查询后解析**当前结果页**，不要用 AJAX POST 再要第 1 页。
-2. 第一页采「共 N 页」与真实每页条数，再排程；翻页仍点「下页」，不要做「到第 N 页」。
-3. 回退 fetch 时**保留** ``#searchAfter``（清空会导致公布站 HTTP 400）。
-4. 400 退避重试，仍失败则 ``complete=false`` 停止，禁止死循环。
+分页策略（2026-12 实测）：
+1. 提交查询后解析**当前结果页**，不要再整页提交要第 1 页。``AdvancedQuery`` 不认分页参数。
+2. 分页只在 ``/Dxb/PageQuery``（XHR）。续页靠 ``searchAfter`` =「上一页末条公开日;申请号」，
+   都去掉点号；带了它，服务端不看 ``pageNum``。每页只认 3 / 10 条，传别的数按 3 条回。
+3. 翻页点站点自己的「下页」，以这次分页请求的状态码为准。请求失败时站点分页条照样前进，
+   页面记录不变；重试仍点「下页」，续页键由站点按页面末条重算，不会跳页。
+4. 结果页刚出来几秒内发分页请求会回 400 或不回；被风控时所有分页请求（站点自己的也一样）都回 400，
+   且每次拖约 10 秒。退避重试后仍失败就 ``complete=false`` 停下，报告停在第几页。
+5. 页数多时先用站点的「每页 10 条」，少翻三分之二的页。
+6. 分页条翻不动但「共 N 页」还没到时，才在页面里用同一请求补页，之后一直补页到结束；
+   站点算出的续页键与本模块不一致时不补页。
 
 -------------------------------------------------------------------------------
 站点防护特征（实测，改站时请重新验证）
@@ -15,8 +21,10 @@
 动态 cookie 才放行真实 DOM。cookie 名随机成对（形如 ``NOh8RTWx6K2dS`` / ``…T``），
 **不可硬编码**。由此有三条硬约束：
 
-- **UA 必须覆盖**（见 ``_new_context``）：无头默认 UA 含 ``HeadlessChrome``，实测直接不放行，
-  首页 DOM 仅 39 字节、检索框永不出现。
+- **UA 用本机浏览器自己的**（见 ``_new_context`` → ``browser.browser_user_agent``），只把
+  ``HeadlessChrome`` 换成 ``Chrome``。带 ``HeadlessChrome`` 时首页 DOM 仅 39 字节、检索框不出现；
+  写死旧版本号（如内核 154 却报 Chrome/120）时页面能打开，**表单提交却回 400**（6 字节正文，
+  页面变成 39 字节空白），等满超时才报错。
 - **gate 轮询必须吞掉** ``Execution context was destroyed``：自跳转会销毁执行上下文。
 - **纯 HTTP 直连不可行**：把浏览器 cookie 搬进 requests 并配齐请求头，实测只回 202 挑战页；
   该 cookie 需页面内 JS 持续参与。故必须在浏览器上下文内发请求（本模块翻页回退即如此）。
@@ -27,11 +35,23 @@ gate 用 ``wait_until="commit"`` + 短轮询，且**直接打开 /Advanced**：�
 限流绑定**会话**而非 IP：连续无间隔提交约第 3 次即被拒，且同 context 内不可恢复
 （重新 gate 实测 41.5 秒仍过不去），换新 context 才行。本模块是「单次查询 + 翻 1–3 页」，
 页间已有 ``page_delay_ms``；若将来改成多查询循环，需按会话级限流重新设计节流。
+
+提交结果按查询文档（POST ``/Dxb/…``）的状态码分三类（``EpubSubmitError.reason``）：
+
+- ``waf_rejected``：非 200 且非 5xx，防护拒绝。冷却后换新会话重试一次。
+- ``submit_not_sent``：点击后 20 秒内没发出查询就重点一次，仍不发再换新会话。
+
+检索框一出现就提交（零点几秒内）会被回 400；等页面 ``load`` 完成再静置 2 秒才提交，
+同一 IP、同一轻查询实测 200（0.6–1.3 秒返回）。
+- ``backend_error``：5xx。宽条件（如只填 ``B25J`` 这类大类）后端可能 300 秒后回 504，不重试。
+- ``backend_timeout``：限时内没有回文档，同样不重试，提示缩窄条件。
+
+gate 超时（放行耗时多在 6–15 秒，偶有超过 45 秒的长尾）也换新会话重试一次。
 """
 from __future__ import annotations
 
-import hashlib
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -52,10 +72,11 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from browser import launch_chromium
+from browser import browser_user_agent, launch_chromium
 from cnipa_parse import (
     EpubSearchHit,
     application_number_for_epub_query,
+    publication_number_for_epub_query,
     parse_reported_page_size,
     parse_reported_total,
     parse_reported_total_pages,
@@ -175,137 +196,97 @@ _RESULT_PAGE_READY_JS = """(titles) => {
     }
     return false;
 }"""
-_RESULT_FINGERPRINT_JS = """() => {
-    const result = document.querySelector("#result");
-    const text = result ? result.innerText.replace(/\\s+/g, " ").trim() : "";
-    return `${location.href}|${text.slice(0, 2000)}`;
+# 站点「下页」：XHR POST 到 #query_form 的 action（/Dxb/PageQuery），站点脚本先把
+# searchAfter 填成上一页末条的「公开日;申请号」（去掉点号）再发；页码只用于显示。
+_NEXT_PAGE_PICK = """() => {
+    const candidates = Array.from(document.querySelectorAll(
+        'a.next_page, a[rel="next"], button[rel="next"], a, button, ' +
+        'input[type="button"], input[type="submit"], span[onclick], li[onclick]'
+    ));
+    const disabled = (element) => {
+        const own = `${element.className || ""} ${element.getAttribute("aria-disabled") || ""}`.toLowerCase();
+        const parent = element.parentElement
+            ? `${element.parentElement.className || ""} ${element.parentElement.getAttribute("aria-disabled") || ""}`.toLowerCase()
+            : "";
+        return element.disabled || element.hasAttribute("disabled") ||
+            own.includes("disabled") || parent.includes("disabled") ||
+            own.includes("btn_dis") || parent.includes("btn_dis") ||
+            own.includes("layui-disabled") || parent.includes("layui-disabled");
+    };
+    for (const element of candidates) {
+        if (disabled(element)) continue;
+        const text = (element.innerText || element.value || "").replace(/\\s+/g, "").trim();
+        const rel = (element.getAttribute("rel") || "").toLowerCase();
+        const title = (element.getAttribute("title") || "").replace(/\\s+/g, "").trim();
+        const aria = (element.getAttribute("aria-label") || "").replace(/\\s+/g, "").trim();
+        const classes = `${element.className || ""} ${element.parentElement?.className || ""}`.toLowerCase();
+        const explicit = rel === "next" || title.includes("下一页") || aria.includes("下一页") ||
+            text.startsWith("下一页") || text.startsWith("下页");
+        const pagerSymbol = [">", "›", "»"].includes(text);
+        const classNext = /(^|[\\s_-])next([\\s_-]|$)/.test(classes);
+        if (!explicit && !pagerSymbol && !classNext) continue;
+        return {element, label: text || title || aria || rel || "next"};
+    }
+    return null;
 }"""
-_RESULT_FINGERPRINT_CHANGED_JS = """(previous) => {
-    const result = document.querySelector("#result");
-    const text = result ? result.innerText.replace(/\\s+/g, " ").trim() : "";
-    return `${location.href}|${text.slice(0, 2000)}` !== previous;
+_FIND_NEXT_PAGE_JS = (
+    "() => { const hit = (" + _NEXT_PAGE_PICK + ")();"
+    " return hit ? {found: true, label: hit.label} : {found: false, label: ''}; }"
+)
+_NEXT_PAGE_MARK = "data-pds-next"
+_MARK_NEXT_PAGE_JS = (
+    "() => { document.querySelectorAll('[" + _NEXT_PAGE_MARK + "]')"
+    ".forEach((el) => el.removeAttribute('" + _NEXT_PAGE_MARK + "'));"
+    " const hit = (" + _NEXT_PAGE_PICK + ")();"
+    " if (!hit) return {found: false, label: ''};"
+    " hit.element.setAttribute('" + _NEXT_PAGE_MARK + "', '1');"
+    " return {found: true, label: hit.label}; }"
+)
+_CLICK_NEXT_PAGE_JS = (
+    "() => { const hit = (" + _NEXT_PAGE_PICK + ")();"
+    " if (!hit) return false; hit.element.click(); return true; }"
+)
+_PAGE_QUERY_ACTION_JS = "() => document.querySelector('#query_form')?.action || ''"
+_SITE_SEARCH_AFTER_JS = "() => document.querySelector('#searchAfter')?.value ?? null"
+_LIST_SHOWS_JS = """(keys) => {
+    const html = document.querySelector("#result")?.innerHTML || "";
+    return keys.every((key) => html.includes(key));
 }"""
-_CURRENT_PAGE_JS = """() => {
-    const el = document.querySelector(".current_page");
-    const n = Number.parseInt((el && el.textContent) || "", 10);
-    return Number.isFinite(n) ? n : null;
+_PAGE_SIZE_OPTIONS_JS = """() => {
+    const el = document.querySelector("#sizeSelect");
+    if (!el) return null;
+    const options = Array.from(el.options, (o) => Number.parseInt(o.value, 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+    return {value: el.value, options};
 }"""
-_PAGE_ADVANCED_JS = """(previous) => {
-    const el = document.querySelector(".current_page");
-    const n = Number.parseInt((el && el.textContent) || "", 10);
-    if (Number.isFinite(n) && previous != null && n !== previous) return true;
-    const result = document.querySelector("#result");
-    const text = result ? result.innerText.replace(/\\s+/g, " ").trim() : "";
-    const fp = `${location.href}|${text.slice(0, 2000)}`;
-    return typeof previous === "string" && fp !== previous;
+_RESTORE_PAGE_SIZE_JS = """(size) => {
+    const select = document.querySelector("#sizeSelect");
+    if (select) select.value = size;
+    const field = document.querySelector("#pageSize");
+    if (field) field.value = size;
 }"""
-# 回退用：保留 searchAfter，禁止清空（清空会 400）
-_FETCH_RESULT_PAGE_JS = """async ({pageNum, pageSize, timeoutMs}) => {
+# 分页条翻不动时补一页：与站点「下页」同一请求，同走 XHR，不改动页面表单。
+_PAGE_QUERY_JS = """(arg) => new Promise((resolve) => {
     const form = document.querySelector("#query_form");
-    if (!form) return {ok: false, error: "missing_query_form"};
-    const pageNumInput = form.querySelector("#pageNum");
-    const pageSizeInput = form.querySelector("#pageSize");
-    if (!pageNumInput || !pageSizeInput) {
-        return {ok: false, error: "missing_page_fields"};
-    }
-    pageNumInput.value = String(pageNum);
-    pageSizeInput.value = String(pageSize);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        const response = await fetch(form.action, {
-            method: "POST",
-            body: new URLSearchParams(new FormData(form)),
-            credentials: "same-origin",
-            signal: controller.signal,
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "X-Requested-With": "XMLHttpRequest",
-            },
-        });
-        const text = await response.text();
-        const currentText = document.querySelector(".current_page")?.textContent || "";
-        const totalText = document.querySelector(".page_total")?.textContent || "";
-        const totalMatch = totalText.match(/共\\s*(\\d+)\\s*页/);
-        const totalScriptMatch = text.match(/\\btotal_page\\s*=\\s*(\\d+)/i) ||
-            text.match(/\\btotalPage\\s*[:=]\\s*(\\d+)/i);
-        return {
-            ok: response.ok,
-            status: response.status,
-            text,
-            currentPage: Number.parseInt(currentText, 10) || pageNum,
-            totalPages: totalMatch ? Number.parseInt(totalMatch[1], 10) :
-                (totalScriptMatch ? Number.parseInt(totalScriptMatch[1], 10) : null),
-        };
-    } catch (error) {
-        return {ok: false, error: String(error)};
-    } finally {
-        clearTimeout(timer);
-    }
-}"""
-_FIND_NEXT_PAGE_JS = """() => {
-    const candidates = Array.from(document.querySelectorAll(
-        'a.next_page, a[rel="next"], button[rel="next"], a, button, ' +
-        'input[type="button"], input[type="submit"], span[onclick], li[onclick]'
-    ));
-    const disabled = (element) => {
-        const own = `${element.className || ""} ${element.getAttribute("aria-disabled") || ""}`.toLowerCase();
-        const parent = element.parentElement
-            ? `${element.parentElement.className || ""} ${element.parentElement.getAttribute("aria-disabled") || ""}`.toLowerCase()
-            : "";
-        return element.disabled || element.hasAttribute("disabled") ||
-            own.includes("disabled") || parent.includes("disabled") ||
-            own.includes("btn_dis") || parent.includes("btn_dis") ||
-            own.includes("layui-disabled") || parent.includes("layui-disabled");
+    if (!form) return resolve({status: 0, error: "missing_query_form", text: ""});
+    const data = new FormData(form);
+    const put = (id, value) => {
+        const el = form.querySelector("#" + id);
+        data.set(el && el.name ? el.name : id, String(value));
     };
-    for (const element of candidates) {
-        if (disabled(element)) continue;
-        const text = (element.innerText || element.value || "").replace(/\\s+/g, "").trim();
-        const rel = (element.getAttribute("rel") || "").toLowerCase();
-        const title = (element.getAttribute("title") || "").replace(/\\s+/g, "").trim();
-        const aria = (element.getAttribute("aria-label") || "").replace(/\\s+/g, "").trim();
-        const classes = `${element.className || ""} ${element.parentElement?.className || ""}`.toLowerCase();
-        const explicit = rel === "next" || title.includes("下一页") || aria.includes("下一页") ||
-            text.startsWith("下一页") || text.startsWith("下页");
-        const pagerSymbol = [">", "›", "»"].includes(text);
-        const classNext = /(^|[\\s_-])next([\\s_-]|$)/.test(classes);
-        if (!explicit && !pagerSymbol && !classNext) continue;
-        return {found: true, label: text || title || aria || rel || "next"};
-    }
-    return {found: false, label: ""};
-}"""
-_CLICK_NEXT_PAGE_JS = """() => {
-    const candidates = Array.from(document.querySelectorAll(
-        'a.next_page, a[rel="next"], button[rel="next"], a, button, ' +
-        'input[type="button"], input[type="submit"], span[onclick], li[onclick]'
-    ));
-    const disabled = (element) => {
-        const own = `${element.className || ""} ${element.getAttribute("aria-disabled") || ""}`.toLowerCase();
-        const parent = element.parentElement
-            ? `${element.parentElement.className || ""} ${element.parentElement.getAttribute("aria-disabled") || ""}`.toLowerCase()
-            : "";
-        return element.disabled || element.hasAttribute("disabled") ||
-            own.includes("disabled") || parent.includes("disabled") ||
-            own.includes("btn_dis") || parent.includes("btn_dis") ||
-            own.includes("layui-disabled") || parent.includes("layui-disabled");
-    };
-    for (const element of candidates) {
-        if (disabled(element)) continue;
-        const text = (element.innerText || element.value || "").replace(/\\s+/g, "").trim();
-        const rel = (element.getAttribute("rel") || "").toLowerCase();
-        const title = (element.getAttribute("title") || "").replace(/\\s+/g, "").trim();
-        const aria = (element.getAttribute("aria-label") || "").replace(/\\s+/g, "").trim();
-        const classes = `${element.className || ""} ${element.parentElement?.className || ""}`.toLowerCase();
-        const explicit = rel === "next" || title.includes("下一页") || aria.includes("下一页") ||
-            text.startsWith("下一页") || text.startsWith("下页");
-        const pagerSymbol = [">", "›", "»"].includes(text);
-        const classNext = /(^|[\\s_-])next([\\s_-]|$)/.test(classes);
-        if (!explicit && !pagerSymbol && !classNext) continue;
-        element.click();
-        return {clicked: true, label: text || title || aria || rel || "next"};
-    }
-    return {clicked: false, label: ""};
-}"""
+    put("pageNum", arg.pageNum);
+    put("pageSize", arg.pageSize);
+    put("searchAfter", arg.searchAfter);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", form.action, true);
+    xhr.timeout = arg.timeoutMs;
+    xhr.setRequestHeader("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+    xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+    xhr.onload = () => resolve({status: xhr.status, text: xhr.responseText || ""});
+    xhr.onerror = () => resolve({status: 0, error: "network_error", text: ""});
+    xhr.ontimeout = () => resolve({status: 0, error: "timeout", text: ""});
+    xhr.send(new URLSearchParams(data).toString());
+})"""
 _PAGER_PLAN_JS = """() => {
     const totalText = (document.querySelector(".page_total")?.textContent || "")
         + "\\n" + (document.body?.innerText || "");
@@ -318,10 +299,38 @@ _PAGER_PLAN_JS = """() => {
         page_size: Number.isFinite(size) && size > 0 ? size : null
     };
 }"""
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-)
+#: 提交后等查询文档的上限（毫秒）。宽条件时后端可能要一两分钟才回。
+_SUBMIT_RESPONSE_TIMEOUT_MS = 150_000
+#: 点击后等查询请求发出的上限（毫秒）。检索框出现时页面脚本可能还没挂好，点击会落空。
+_SUBMIT_SENT_TIMEOUT_MS = 20_000
+#: 点击前等页面加载完成的上限（毫秒）。
+_PAGE_SCRIPTS_TIMEOUT_MS = 15_000
+_PAGE_SCRIPTS_READY_JS = "() => document.readyState === 'complete'"
+#: 放行后检索框一出现就提交会被回 400：页面加载完成后再静置这么久（毫秒）才提交。
+_PAGE_SETTLE_MS = 2_000
+#: 换新会话重试前的冷却（秒）：刚被拒时立刻换会话仍会被挡在 gate 外。
+_FRESH_SESSION_COOLDOWN_SEC = 8.0
+#: 结果页出来后到第一次分页请求的最短间隔（毫秒）。实测 2–5 秒内发出常回 400 或不回，6 秒后多能放行。
+_PAGE_QUERY_SETTLE_MS = 8_000
+#: 等分页响应的上限（毫秒）。被风控时 400 要拖约 10 秒才回。
+_PAGE_QUERY_TIMEOUT_MS = 30_000
+#: 切换每页条数时等响应的上限（毫秒）。失败只是保持原条数，不必久等。
+_PAGE_SIZE_SWITCH_TIMEOUT_MS = 15_000
+#: 分页响应回来后，等站点把新记录画进 #result 的上限（毫秒）。
+_PAGE_RENDER_TIMEOUT_MS = 20_000
+
+
+class EpubSubmitError(RuntimeError):
+    """提交高级查询失败。
+
+    ``reason``：``waf_rejected`` / ``submit_not_sent`` / ``backend_error`` / ``backend_timeout``。
+    """
+
+    def __init__(self, reason: str, message: str, *, status: int | None = None) -> None:
+        self.reason = reason
+        self.status = status
+        shown = status if status is not None else "-"
+        super().__init__(f"reason={reason} status={shown} {message}")
 
 
 @dataclass
@@ -382,8 +391,12 @@ def _gate(
             return
     try:
         page.goto(url, wait_until="commit", timeout=_GATE_GOTO_TIMEOUT_MS)
-    except (PlaywrightTimeoutError, Error):
-        pass  # 自跳转期间 goto 可能报错，后面以字段是否出现为准
+    except (PlaywrightTimeoutError, Error) as exc:
+        if "ERR_BLOCKED_BY_CLIENT" in str(exc):
+            raise RuntimeError(
+                "浏览器拦截了 http 页面（多为 Chrome「始终使用安全连接」），没有发出请求"
+            ) from exc
+        # 自跳转期间 goto 可能报错，后面以字段是否出现为准
     deadline = time.monotonic() + limit
     # 次数与时间双重上限：``wait_for_timeout`` 在测试替身上不会真的等待，
     # 只靠时间判断会空转到超时。
@@ -453,6 +466,15 @@ def _hit_key(hit: EpubSearchHit) -> str:
         or (hit.title or "")[:120]
         or hit.raw_html[:120]
     )
+
+
+def search_after_for(hit: EpubSearchHit) -> str | None:
+    """站点续页键：本页末条「公开日;申请号」，都去掉点号，如 ``20261110;2026106226235``。"""
+    date = re.sub(r"\D", "", hit.publication_date or "")
+    number = re.sub(r"[^0-9X]", "", (hit.application_number or "").upper())
+    if len(date) != 8 or not number:
+        return None
+    return f"{date};{number}"
 
 
 def _merge_hits(target: list[EpubSearchHit], incoming: list[EpubSearchHit]) -> None:
@@ -554,6 +576,8 @@ def _adapt_advanced_fields(fields: dict[str, str]) -> dict[str, str]:
             continue
         if field == "application_number":
             text = application_number_for_epub_query(text) or text
+        elif field == "publication_number":
+            text = publication_number_for_epub_query(text) or text
         adapted[field] = text
     return adapted
 
@@ -567,35 +591,85 @@ def submit_advanced_query(page: Page, fields: dict[str, str], *, patent_type: st
             filled[field] = value
     if not filled:
         raise ValueError("advanced search needs at least one filled field")
-    last_error: Exception | None = None
-    for attempt in range(3):
+    _submit_and_wait(page, lambda: _click_advanced_submit(page))
+    return filled
+
+
+def _is_query_request(request) -> bool:
+    try:
+        return (
+            request.resource_type == "document"
+            and request.method == "POST"
+            and "/Dxb/" in request.url
+        )
+    except Error:
+        return False
+
+
+def _is_query_document(response) -> bool:
+    try:
+        return _is_query_request(response.request)
+    except Error:
+        return False
+
+
+def _wait_page_scripts(page: Page) -> None:
+    try:
+        page.wait_for_function(_PAGE_SCRIPTS_READY_JS, timeout=_PAGE_SCRIPTS_TIMEOUT_MS)
+    except (PlaywrightTimeoutError, Error):
+        pass
+    page.wait_for_timeout(_PAGE_SETTLE_MS)
+
+
+def _click_advanced_submit(page: Page) -> None:
+    btn = page.locator("#advForm button[onclick*='adv_Query']")
+    if btn.count():
+        btn.first.click(no_wait_after=True)
+        return
+    form = page.query_selector("#advForm")
+    if form is None:
+        raise RuntimeError("高级查询未找到 #advForm")
+    submit_btn = form.query_selector("button")
+    if submit_btn is None:
+        raise RuntimeError("高级查询未找到提交按钮")
+    submit_btn.click(no_wait_after=True)
+
+
+def _submit_and_wait(page: Page, click: Callable[[], None]) -> None:
+    """点提交后先确认查询已发出，再看查询文档状态码；非 200 立即归类报错，不等满结果页超时。"""
+    _wait_page_scripts(page)
+    for attempt in (1, 2):
+        sent = False
         try:
-            with page.expect_navigation(timeout=120_000, wait_until="commit"):
-                btn = page.locator("#advForm button[onclick*='adv_Query']")
-                if btn.count():
-                    btn.first.click()
-                else:
-                    form = page.query_selector("#advForm")
-                    if form is None:
-                        raise RuntimeError("高级查询未找到 #advForm")
-                    submit_btn = form.query_selector("button")
-                    if submit_btn is None:
-                        raise RuntimeError("高级查询未找到提交按钮")
-                    submit_btn.click()
-            _wait_result_page_ready(page)
-            return filled
-        except (Error, PlaywrightTimeoutError) as exc:
-            last_error = exc
-            if page.title().strip() in (EPUB_TITLE_RESULT, EPUB_TITLE_NO_HIT):
-                try:
-                    _wait_result_page_ready(page)
-                    return filled
-                except (Error, PlaywrightTimeoutError):
-                    pass
-            page.wait_for_timeout(1_000 * (attempt + 1))
-    if last_error:
-        raise last_error
-    raise RuntimeError("CNIPA advanced search did not start")
+            with page.expect_response(
+                _is_query_document, timeout=_SUBMIT_RESPONSE_TIMEOUT_MS
+            ) as info:
+                with page.expect_request(_is_query_request, timeout=_SUBMIT_SENT_TIMEOUT_MS):
+                    click()
+                sent = True
+            break
+        except PlaywrightTimeoutError as exc:
+            if sent:
+                raise EpubSubmitError(
+                    "backend_timeout",
+                    f"{_SUBMIT_RESPONSE_TIMEOUT_MS // 1000} 秒内公布站未返回结果，请缩窄检索条件",
+                ) from exc
+            if attempt == 2:
+                raise EpubSubmitError(
+                    "submit_not_sent", "点击提交后未发出查询，页面脚本可能未就绪"
+                ) from exc
+            print("EPUB_SEARCH_NOTE: submit_not_sent reclick=1", file=sys.stderr, flush=True)
+            _wait_page_scripts(page)
+    status = int(info.value.status)
+    if status >= 500:
+        raise EpubSubmitError(
+            "backend_error", "公布站后端出错或超时，请缩窄检索条件", status=status
+        )
+    if status != 200:
+        raise EpubSubmitError(
+            "waf_rejected", "公布站防护拒绝了本次提交", status=status
+        )
+    _wait_result_page_ready(page)
 
 
 def submit_advanced_inventor_search(page: Page, inventor: str, *, catalog_id: str | None = None) -> dict[str, str]:
@@ -603,9 +677,12 @@ def submit_advanced_inventor_search(page: Page, inventor: str, *, catalog_id: st
         apply_epub_advanced_catalog_filter(page, catalog_id)
         if not fill_advanced_field(page, "inventor", inventor):
             raise RuntimeError("CNIPA advanced-search inventor field #e72 missing")
-        with page.expect_navigation(timeout=120_000, wait_until="commit"):
-            page.locator("#advForm button[onclick*='adv_Query']").click()
-        _wait_result_page_ready(page)
+        _submit_and_wait(
+            page,
+            lambda: page.locator("#advForm button[onclick*='adv_Query']").click(
+                no_wait_after=True
+            ),
+        )
         return {"inventor": inventor.strip()}
     return submit_advanced_query(page, {"inventor": inventor}, patent_type=TYPE_ALL)
 
@@ -615,100 +692,148 @@ def has_next_result_page(page: Page) -> bool:
     return bool(found and found.get("found"))
 
 
-def _fetch_next_fragment(
-    page: Page,
-    *,
-    page_num: int,
-    page_size: int,
-    retries: int,
-    backoff_ms: int,
-) -> tuple[dict | None, str | None]:
-    last_error = None
-    for attempt in range(max(1, retries + 1)):
-        result = page.evaluate(
-            _FETCH_RESULT_PAGE_JS,
-            {"pageNum": page_num, "pageSize": page_size, "timeoutMs": 30_000},
-        )
-        status = result.get("status")
-        if status == 400 or str(result.get("error") or "").find("400") >= 0:
-            last_error = "http_400"
-            page.wait_for_timeout(backoff_ms * (attempt + 1))
-            continue
-        if result.get("ok") and result.get("text"):
-            return result, None
-        last_error = str(result.get("error") or f"http_{status}")
-        page.wait_for_timeout(backoff_ms * (attempt + 1))
-    return None, last_error
+def _note(message: str) -> None:
+    print(f"EPUB_SEARCH_NOTE: {message}", file=sys.stderr, flush=True)
+
+
+def _page_query_matcher(page: Page) -> Callable[[object], bool]:
+    """匹配站点分页请求的响应：POST 到 #query_form 的 action。"""
+    try:
+        action = str(page.evaluate(_PAGE_QUERY_ACTION_JS) or "")
+    except Error:
+        action = ""
+    path = action.split("?", 1)[0] if action else ""
+
+    def matches(response) -> bool:
+        try:
+            if response.request.method != "POST":
+                return False
+            url = response.url.split("?", 1)[0]
+            return url == path if path else "/Dxb/PageQuery" in url
+        except Error:
+            return False
+
+    return matches
+
+
+def _wait_list_shows(page: Page, hits: list[EpubSearchHit]) -> None:
+    """等站点把这批记录画进 #result；下一次「下页」要从页面上的末条取续页键。"""
+    keys = [hit.pub_number for hit in (hits[0], hits[-1]) if hit.pub_number] if hits else []
+    if not keys:
+        return
+    try:
+        page.wait_for_function(_LIST_SHOWS_JS, arg=keys, timeout=_PAGE_RENDER_TIMEOUT_MS)
+    except (PlaywrightTimeoutError, Error):
+        _note("page_render_slow")
+
+
+def _site_page_query(
+    page: Page, trigger: Callable[[], None], *, timeout_ms: int = _PAGE_QUERY_TIMEOUT_MS
+) -> tuple[int, str]:
+    """触发站点自己的分页请求，返回 (状态码, 响应正文)；没等到响应时状态码为 0。"""
+    try:
+        with page.expect_response(_page_query_matcher(page), timeout=timeout_ms) as info:
+            trigger()
+        response = info.value
+        status = int(response.status)
+        return status, (response.text() if status == 200 else "")
+    except (PlaywrightTimeoutError, Error) as exc:
+        _note(f"page_query_error {type(exc).__name__}: {str(exc).splitlines()[0][:100]}")
+        return 0, ""
 
 
 def advance_to_next_result_page(
     page: Page,
     *,
-    next_page_num: int | None = None,
-    page_size: int = 3,
     retries: int = 2,
     backoff_ms: int = 1500,
-) -> str:
-    """Advance one result page; return advanced / last_page / stalled / http_400."""
-    previous_page = page.evaluate(_CURRENT_PAGE_JS)
-    previous = previous_page if previous_page is not None else page.evaluate(
-        _RESULT_FINGERPRINT_JS
+) -> tuple[str, str]:
+    """点站点自己的「下页」，返回 (状态, 本页 HTML 片段)。
+
+    状态：``advanced`` / ``last_page``（没有可点的「下页」）/ ``http_400`` / ``stalled``。
+    以分页请求的状态码为准，不等页面文字变化。请求失败时站点分页条照样前进一格，
+    重试仍点「下页」：续页键由站点按页面上的末条重新取，内容不会跳页。
+    """
+    status = 0
+    for attempt in range(max(0, retries) + 1):
+        found = page.evaluate(_MARK_NEXT_PAGE_JS)
+        if not (found and found.get("found")):
+            return "last_page", ""
+        target = page.locator(f"[{_NEXT_PAGE_MARK}]").first
+
+        def press() -> None:
+            # 浮层挡住或分页条刚重画时真实点击会落空，改在页面里重新找「下页」再点
+            try:
+                target.click(timeout=5_000)
+            except Error:
+                page.evaluate(_CLICK_NEXT_PAGE_JS)
+
+        status, text = _site_page_query(page, press)
+        if status == 200:
+            _wait_list_shows(page, parse_search_result_html(text))
+            return "advanced", text
+        _note(f"page_query status={status or 'none'} attempt={attempt + 1}")
+        if attempt < retries:
+            page.wait_for_timeout(backoff_ms * (2**attempt))
+    return ("http_400" if status == 400 else "stalled"), ""
+
+
+def replay_result_page(
+    page: Page,
+    *,
+    page_num: int,
+    page_size: int,
+    search_after: str,
+) -> tuple[str, str]:
+    """站点分页条翻不动时，用同一请求补一页；只试一次，返回 (状态, 本页 HTML 片段)。"""
+    result = page.evaluate(
+        _PAGE_QUERY_JS,
+        {
+            "pageNum": page_num,
+            "pageSize": page_size,
+            "searchAfter": search_after,
+            "timeoutMs": _PAGE_QUERY_TIMEOUT_MS,
+        },
     )
-    clicked = page.evaluate(_CLICK_NEXT_PAGE_JS)
-    if clicked and clicked.get("clicked"):
+    status = int(result.get("status") or 0) if isinstance(result, dict) else 0
+    text = str(result.get("text") or "") if isinstance(result, dict) else ""
+    if status == 200 and text.strip():
+        return "advanced", text
+    _note(f"page_replay status={status or 'none'}")
+    return ("http_400" if status == 400 else "stalled"), ""
+
+
+def switch_to_larger_page_size(
+    page: Page, current: int, *, retries: int = 1, backoff_ms: int = 1500
+) -> int:
+    """用站点自己的「每页 N 条」换成最大档，少翻几次页；失败则恢复原档并返回原条数。"""
+    try:
+        info = page.evaluate(_PAGE_SIZE_OPTIONS_JS)
+    except Error:
+        return current
+    options = [int(n) for n in (info or {}).get("options") or [] if int(n) > 0]
+    best = max(options, default=current)
+    if best <= current:
+        return current
+    for attempt in range(max(0, retries) + 1):
+        status, text = _site_page_query(
+            page,
+            lambda: page.select_option("#sizeSelect", str(best), timeout=10_000),
+            timeout_ms=_PAGE_SIZE_SWITCH_TIMEOUT_MS,
+        )
+        hits = parse_search_result_html(text) if status == 200 else []
+        if hits:
+            _wait_list_shows(page, hits)
+            _note(f"page_size {current}->{best}")
+            return best
+        _note(f"page_size_switch status={status or 'none'} attempt={attempt + 1}")
         try:
-            page.wait_for_function(
-                _PAGE_ADVANCED_JS,
-                arg=previous,
-                timeout=120_000,
-            )
-            _wait_result_page_ready(page)
-            return "advanced"
-        except (PlaywrightTimeoutError, Error):
-            try:
-                page.wait_for_load_state("domcontentloaded", timeout=20_000)
-            except Exception:
-                pass
-            try:
-                changed = page.evaluate(_PAGE_ADVANCED_JS, previous)
-            except Exception:
-                changed = False
-            if changed is True:
-                try:
-                    _wait_result_page_ready(page)
-                except (PlaywrightTimeoutError, Error):
-                    pass
-                return "advanced"
-    if next_page_num is None or not page.query_selector("#query_form"):
-        if clicked and clicked.get("clicked"):
-            return "stalled"
-        return "last_page"
-    result, error = _fetch_next_fragment(
-        page,
-        page_num=next_page_num,
-        page_size=page_size,
-        retries=retries,
-        backoff_ms=backoff_ms,
-    )
-    if error == "http_400":
-        return "http_400"
-    if result is None:
-        return "stalled"
-    html = str(result.get("text") or "")
-    if not html.strip():
-        return "stalled"
-    page.evaluate(
-        """(html) => {
-            const result = document.querySelector("#result");
-            if (result) {
-                result.innerHTML = html;
-                return;
-            }
-            document.body.insertAdjacentHTML("beforeend", html);
-        }""",
-        html,
-    )
-    return "advanced"
+            page.evaluate(_RESTORE_PAGE_SIZE_JS, str(current))
+        except Error:
+            pass
+        if attempt < retries:
+            page.wait_for_timeout(backoff_ms * (2**attempt))
+    return current
 
 
 def _read_pager_plan(page: Page, html: str) -> tuple[int | None, int | None]:
@@ -732,6 +857,11 @@ def _read_pager_plan(page: Page, html: str) -> tuple[int | None, int | None]:
         except (TypeError, ValueError):
             pass
     return total_pages, page_size
+
+
+def _count_fits(hit_count: int, total_pages: int, page_size: int) -> bool:
+    """翻完时条数应落在「前几页满页、末页至少 1 条」的区间里，否则有漏页或重页。"""
+    return (total_pages - 1) * page_size < hit_count <= total_pages * page_size
 
 
 def _hit_count_estimate(
@@ -814,115 +944,121 @@ def collect_result_pages(
             html_bytes=0,
         )
 
+    ready_at = time.monotonic()
+    html = _safe_page_content(page)
+    html_bytes = len(html)
+    total_reported = parse_reported_total(html)
+    total_pages, shown_size = _read_pager_plan(page, html)
+    size_known = shown_size is not None
+    page_size = shown_size or fallback_size
+
+    def budget_for(pages: int | None) -> int:
+        return resolve_page_budget(
+            requested=None if want_complete else max_pages,
+            want_complete=want_complete,
+            total_pages=pages,
+            cfg=settings,
+        )
+
+    def settle() -> None:
+        left = _PAGE_QUERY_SETTLE_MS - int((time.monotonic() - ready_at) * 1000)
+        if left > 0:
+            page.wait_for_timeout(left)
+
+    page_budget = budget_for(total_pages)
+    if page_budget > 1 and total_pages and total_pages > 1:
+        settle()
+        larger = switch_to_larger_page_size(
+            page, page_size, retries=min(1, retries), backoff_ms=backoff_ms
+        )
+        if larger != page_size:
+            html = _safe_page_content(page)
+            html_bytes += len(html)
+            total_pages, shown_size = _read_pager_plan(page, html)
+            page_size = shown_size or larger
+            size_known = True
+            page_budget = budget_for(total_pages)
+
+    page_hits = parse_search_result_html(html)
     hits: list[EpubSearchHit] = []
-    fingerprints: set[str] = set()
-    pages_scanned = 0
-    total_reported = None
-    total_pages: int | None = None
-    page_size_actual: int | None = None
-    first_page_hit_count: int | None = None
-    page_budget = max(1, int(max_pages))
-    html_bytes = 0
+    _merge_hits(hits, page_hits)
+    pages_scanned = 1
+    first_page_hit_count = len(hits)
+    # 站点自己算出的续页键与本模块算法一致时才放心补页；页面已落后时只能继续补页。
+    keyset_agrees: bool | None = None
+    replaying = False
+
+    def finish(complete: bool, reason: str) -> PagedSearchResult:
+        if complete and total_pages and not _count_fits(len(hits), total_pages, page_size):
+            _note(f"count_mismatch hits={len(hits)} pages={total_pages} size={page_size}")
+            complete, reason = False, "count_mismatch"
+        return _finish_pages(
+            hits=hits,
+            pages_scanned=pages_scanned,
+            complete=complete,
+            stop_reason=reason,
+            total_reported=total_reported,
+            total_pages=total_pages,
+            page_size_actual=page_size,
+            first_page_hit_count=first_page_hit_count,
+            page_budget=page_budget,
+            html_bytes=html_bytes,
+        )
 
     while True:
-        html = _safe_page_content(page)
-        html_bytes += len(html)
-        digest = hashlib.sha256(html.encode("utf-8", errors="replace")).hexdigest()
-        if digest in fingerprints:
-            return _finish_pages(
-                hits=hits,
-                pages_scanned=pages_scanned,
-                complete=False,
-                stop_reason="repeated_page",
-                total_reported=total_reported,
-                total_pages=total_pages,
-                page_size_actual=page_size_actual,
-                first_page_hit_count=first_page_hit_count,
-                page_budget=page_budget,
-                html_bytes=html_bytes,
-            )
-        fingerprints.add(digest)
-        pages_scanned += 1
-        if total_reported is None:
-            total_reported = parse_reported_total(html)
-        if pages_scanned == 1:
-            total_pages, page_size_actual = _read_pager_plan(page, html)
-            if page_size_actual is None:
-                page_size_actual = fallback_size
-            page_budget = resolve_page_budget(
-                requested=None if want_complete else max_pages,
-                want_complete=want_complete,
-                total_pages=total_pages,
-                cfg=settings,
-            )
-        _merge_hits(hits, parse_search_result_html(html))
-        if pages_scanned == 1:
-            first_page_hit_count = len(hits)
-
+        if total_pages and pages_scanned >= total_pages:
+            return finish(True, "last_page")
+        if not total_pages and size_known and len(page_hits) < page_size:
+            return finish(True, "last_page")
         if pages_scanned >= page_budget:
-            has_next = has_next_result_page(page)
-            reached_total = bool(total_pages and pages_scanned >= total_pages)
-            if not has_next or reached_total:
-                return _finish_pages(
-                    hits=hits,
-                    pages_scanned=pages_scanned,
-                    complete=True,
-                    stop_reason="last_page",
-                    total_reported=total_reported,
-                    total_pages=total_pages,
-                    page_size_actual=page_size_actual,
-                    first_page_hit_count=first_page_hit_count,
-                    page_budget=page_budget,
-                    html_bytes=html_bytes,
-                )
-            stop = "max_pages_hard" if want_complete and total_pages is None else "max_pages"
-            return _finish_pages(
-                hits=hits,
-                pages_scanned=pages_scanned,
-                complete=False,
-                stop_reason=stop,
-                total_reported=total_reported,
-                total_pages=total_pages,
-                page_size_actual=page_size_actual,
-                first_page_hit_count=first_page_hit_count,
-                page_budget=page_budget,
-                html_bytes=html_bytes,
-            )
+            if not total_pages and not has_next_result_page(page):
+                return finish(True, "last_page")
+            hard = want_complete and total_pages is None
+            return finish(False, "max_pages_hard" if hard else "max_pages")
 
-        status = advance_to_next_result_page(
-            page,
-            next_page_num=pages_scanned + 1,
-            page_size=page_size_actual or fallback_size,
-            retries=retries,
-            backoff_ms=backoff_ms,
-        )
-        if status == "last_page":
-            return _finish_pages(
-                hits=hits,
-                pages_scanned=pages_scanned,
-                complete=True,
-                stop_reason=status,
-                total_reported=total_reported,
-                total_pages=total_pages,
-                page_size_actual=page_size_actual,
-                first_page_hit_count=first_page_hit_count,
-                page_budget=page_budget,
-                html_bytes=html_bytes,
+        expected = search_after_for(page_hits[-1]) if page_hits else None
+        if pages_scanned == 1:
+            settle()
+        else:
+            page.wait_for_timeout(delay_ms)
+        status, fragment = ("stalled", "")
+        if not replaying:
+            status, fragment = advance_to_next_result_page(
+                page, retries=retries, backoff_ms=backoff_ms
             )
-        if status in ("stalled", "http_400"):
-            return _finish_pages(
-                hits=hits,
-                pages_scanned=pages_scanned,
-                complete=False,
-                stop_reason=status,
-                total_reported=total_reported,
-                total_pages=total_pages,
-                page_size_actual=page_size_actual,
-                first_page_hit_count=first_page_hit_count,
-                page_budget=page_budget,
-                html_bytes=html_bytes,
+            if status == "advanced" and expected:
+                try:
+                    site_key = page.evaluate(_SITE_SEARCH_AFTER_JS)
+                except Error:
+                    site_key = None
+                if site_key:
+                    keyset_agrees = site_key == expected
+                    if not keyset_agrees:
+                        _note(f"keyset_differs site={site_key} ours={expected}")
+            if status == "last_page" and not total_pages:
+                return finish(True, "last_page")
+        if status != "advanced":
+            if not expected or keyset_agrees is False:
+                return finish(False, "stalled" if status == "last_page" else status)
+            status, fragment = replay_result_page(
+                page,
+                page_num=pages_scanned + 1,
+                page_size=page_size,
+                search_after=expected,
             )
-        page.wait_for_timeout(delay_ms)
+            if status != "advanced":
+                return finish(False, status)
+            replaying = True
+
+        html_bytes += len(fragment)
+        page_hits = parse_search_result_html(fragment)
+        if not page_hits:
+            return finish(not total_pages, "last_page" if not total_pages else "stalled")
+        known = {_hit_key(hit) for hit in hits}
+        if any(_hit_key(hit) in known for hit in page_hits):
+            return finish(False, "repeated_page")
+        _merge_hits(hits, page_hits)
+        pages_scanned += 1
 
 
 def _launch_browser(p: Playwright) -> Browser:
@@ -931,18 +1067,17 @@ def _launch_browser(p: Playwright) -> Browser:
 
 
 def _new_context(browser: Browser) -> BrowserContext:
-    if sys.platform == "darwin":
-        platform_token = "Macintosh; Intel Mac OS X 10_15_7"
-    elif sys.platform.startswith("linux"):
-        platform_token = "X11; Linux x86_64"
-    else:
-        platform_token = "Windows NT 10.0; Win64; x64"
-    user_agent = DEFAULT_USER_AGENT.replace("Windows NT 10.0; Win64; x64", platform_token)
     return browser.new_context(
-        user_agent=user_agent,
+        user_agent=browser_user_agent(browser),
         locale="zh-CN",
         viewport={"width": 1280, "height": 900},
     )
+
+
+def _worth_fresh_session(exc: Exception) -> bool:
+    if isinstance(exc, EpubSubmitError):
+        return exc.reason in ("waf_rejected", "submit_not_sent")
+    return isinstance(exc, TimeoutError)
 
 
 def search_advanced(
@@ -964,20 +1099,35 @@ def search_advanced(
     pw_gen = playwright_factory or sync_playwright
     with pw_gen() as p:
         browser = _launch_browser(p)
-        context = _new_context(browser)
         try:
-            page = context.new_page()
-            # 直接去高级查询页：实测无需先过首页即可放行，省掉一次整页加载。
-            wait_for_epub_advanced_ready(page)
-            filled = submit_advanced_query(page, fields, patent_type=patent_type)
-            result = collect_result_pages(
-                page,
-                max_pages=page_limit,
-                want_complete=want_complete,
-                cfg=settings,
-            )
-            result.filled_fields = filled
-            return result
+            for attempt in (1, 2):
+                context = _new_context(browser)
+                try:
+                    page = context.new_page()
+                    # 直接去高级查询页：实测无需先过首页即可放行，省掉一次整页加载。
+                    wait_for_epub_advanced_ready(page)
+                    filled = submit_advanced_query(page, fields, patent_type=patent_type)
+                    result = collect_result_pages(
+                        page,
+                        max_pages=page_limit,
+                        want_complete=want_complete,
+                        cfg=settings,
+                    )
+                    result.filled_fields = filled
+                    return result
+                except (TimeoutError, EpubSubmitError) as exc:
+                    if attempt == 2 or not _worth_fresh_session(exc):
+                        raise
+                    cause = getattr(exc, "reason", "gate_timeout")
+                    print(
+                        f"EPUB_SEARCH_NOTE: fresh_session_retry cause={cause} "
+                        f"cooldown_s={_FRESH_SESSION_COOLDOWN_SEC:g}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                finally:
+                    context.close()
+                time.sleep(_FRESH_SESSION_COOLDOWN_SEC)
         finally:
-            context.close()
             browser.close()
+    raise RuntimeError("CNIPA advanced search did not start")

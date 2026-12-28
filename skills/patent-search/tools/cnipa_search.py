@@ -134,6 +134,7 @@ def completeness_note(
     page_budget: int | None,
     pages_remaining: int | None = None,
     has_next: bool | None = None,
+    stop_reason: str | None = None,
 ) -> str:
     """门禁用总页数说话：没采到总页数时只谈「下页」，采到了才谈全部/剩余页。"""
     remaining = pages_remaining
@@ -143,6 +144,16 @@ def completeness_note(
         if total_pages is not None:
             return f"已翻完全部分页（共 {total_pages} 页）"
         return "已翻到末页（没有「下页」）"
+    if stop_reason == "count_mismatch":
+        return (
+            f"已翻到第 {pages_scanned} 页，但条数与「共 {total_pages} 页」对不上，"
+            "可能漏页或漏解析，不得将本次结果表述为完整清单"
+        )
+    if stop_reason == "repeated_page":
+        return (
+            f"第 {pages_scanned + 1} 页拿回了已有记录，停在第 {pages_scanned} 页，"
+            "不得将本次结果表述为完整清单"
+        )
     if total_pages is not None:
         leftover = remaining if remaining is not None else max(0, int(total_pages) - int(pages_scanned))
         if page_budget is not None and int(page_budget) < int(total_pages):
@@ -168,11 +179,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--abstract",
         default="",
-        help="摘要/简要说明；可用 and / or / not（运算符前后空格）",
+        help="摘要/简要说明；只用 and / or / not（运算符前后空格），不要用 ? / %%",
     )
-    parser.add_argument("--class", dest="class_code", default="", help="分类号 IPC/LOC")
+    parser.add_argument("--class", dest="class_code", default="", help="分类号 IPC/LOC 前缀，不要两头加 %%")
     parser.add_argument("--application-number", default="", help="申请号")
-    parser.add_argument("--publication-number", default="", help="公开号/公告号")
+    parser.add_argument("--publication-number", default="", help="公开号/公告号；填表时去掉 CN/ZL 前缀")
     parser.add_argument(
         "--type",
         default=TYPE_ALL,
@@ -328,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             pages_scanned=search.pages_scanned,
             page_budget=search.page_budget,
             pages_remaining=search.pages_remaining,
+            stop_reason=search.stop_reason,
         ),
         "candidate_count": len(search.hits),
         "matched_count": len(matched),
@@ -366,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
                 page_budget=search.page_budget,
                 pages_remaining=search.pages_remaining,
                 has_next=True,
+                stop_reason=search.stop_reason,
             ),
             file=sys.stderr,
             flush=True,

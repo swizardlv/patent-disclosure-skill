@@ -52,7 +52,8 @@ git clone <本仓库 URL> "$env:USERPROFILE\.cursor\skills\patent-disclosure-ski
 
 若未使用上述 `skills/` 布局，也可**直接用 Cursor 打开本仓库根目录**作为工作区。分步指令在：
 
-- `skills/patent-disclosure/prompts/`（交底；含 `invention/`、`utility_model/`、`design/`、填表 / 线稿，以及旁路 `fence/` 保护型 1+N）
+- `skills/patent-disclosure/prompts/`（交底；含 `invention/`、`utility_model/`、`design/`、填表 / 线稿）
+- `skills/patent-layout/prompts/`（专利布局；须显式）
 - `skills/patent-application/prompts/`（申请文件四件套；须指定交底目录）
 - `skills/patent-docket/prompts/`（交底到申请一趟串起来；须显式）
 - `skills/patent-reader/prompts/`（通俗解读；含本包 `fill_*`）
@@ -93,6 +94,12 @@ python skills/patent-disclosure/tools/md_to_docx.py -i 定稿.md -o 定稿.docx 
 ```
 
 **实用新型 / 外观**定稿以各类型 `skills/patent-disclosure/prompts/utility_model|design/disclosure_builder.md` 为准：填表产出 `structure_schema`/`appearance_schema` + **`figure_plan.yaml`**，成文只嵌清单入文图（结构图或视图；docx 对实用建议、对外观可选）。不跑发明 mermaid 时，仍建议装 `requirements.txt`（扫 Word/PPT、出 docx）。
+
+扫描目录里有 **PDF** 时再装：
+
+```bash
+pip install -r skills/patent-disclosure/tools/requirements-pdf.txt
+```
 
 仅在编辑器里**手写** Markdown、完全不跑仓库脚本时，才不必装 Python。
 
@@ -180,6 +187,20 @@ python skills/patent-docket/tools/emit_tracker.py --yaml outputs/docket/{案件s
 
 产物在 `outputs/docket/{案件}/`（`docket.yaml` + `TRACKER.md`），机读前缀 `DOCKET_DIR:` / `DOCKET_YAML:` / `DOCKET_OK:` / `DOCKET_ERROR:`。细则见 [skills/patent-docket/SKILL.md](skills/patent-docket/SKILL.md)。
 
+## 可选：专利布局（须显式）
+
+保护型 1+N：分解 → 突围 → 功效矩阵 → 立项，出单文件页面；确认后再分件派工交底。须点名「专利布局 / 专利围栏 / 族树」。不另装依赖（根目录 `PyYAML`；Word 转 md 用本包 `import_core_docx.py`）。查新用本包 `tools/crawl/`（依赖同交底包 Playwright）。已公开专利作起点时，由本包派解读包取权要，不要把文件丢给交底包重写成文。
+
+```bash
+python skills/patent-layout/tools/import_core_docx.py -i 用户交底.docx -o outputs/{案件}/用户交底.md
+python skills/patent-layout/tools/check_layout.py --family outputs/{案件}/fence/family.yaml --around outputs/{案件}/fence/design_around.yaml --matrix outputs/{案件}/fence/matrix.yaml
+python skills/patent-layout/tools/check_scorecard.py -i outputs/{案件}/fence/scorecard.yaml --case-dir outputs/{案件}
+python skills/patent-layout/tools/emit_fence_html.py --dir outputs/{案件}/fence
+python skills/patent-layout/tools/emit_briefs.py --dir outputs/{案件}/fence
+```
+
+产物在 `outputs/{案件}/fence/`（`专利布局-{时间戳}.html` + 五份 yaml；确认后 `briefs/`）。细则见 [skills/patent-layout/SKILL.md](skills/patent-layout/SKILL.md)。
+
 ## 可选：审查答复案例库（默认关闭）
 
 显式触发「审查答复 / 案例入库 / `/oa`」后使用。配置与向量库默认在操作系统**文档**目录：`{Documents}/patent-disclosure-skill/oa/`（`PATENT_OA_HOME` 可覆盖）。**推荐**智谱 `embedding-3`；亦支持 DashScope / MiniMax / 本地 / OpenAI（`config.py set --preset …`）。
@@ -198,7 +219,7 @@ python skills/patent-oa/tools/search_cases.py --query "创造性 区别特征" -
 # python skills/patent-oa/tools/emit_opinion_docx.py -i outputs/oa/案/意见陈述_时间戳.md
 ```
 
-Obsidian 案例落在 `{vault}/oa/cases/history/`（另有 `pending/`、`drafts/`、`playbooks/`）。与主依赖**独立**。细则见 `skills/patent-oa/prompts/`、`skills/patent-oa/tools/README.md`、[skills/patent-oa/SKILL.md](skills/patent-oa/SKILL.md)。
+Obsidian 案例落在 `{vault}/oa/cases/history/`（另有 `pending/`、`drafts/`）。与主依赖**独立**。细则见 `skills/patent-oa/prompts/`、`skills/patent-oa/tools/README.md`、[skills/patent-oa/SKILL.md](skills/patent-oa/SKILL.md)。
 
 ## 强烈建议：专利通俗解读 + Obsidian 库
 
@@ -225,7 +246,7 @@ $env:PATENT_READER_GLOSSARY_DIR = "Research/术语"
 ```
 
 ```bash
-pip install -r skills/patent-reader/tools/requirements.txt   # PDF：pymupdf
+pip install -r skills/patent-reader/tools/requirements.txt   # PyYAML + PDF：pymupdf
 pip install -r skills/patent-map/tools/requirements.txt     # 可选：专利地图语义地形（fastembed，不含 PyTorch）
 ```
 

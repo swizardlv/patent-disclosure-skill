@@ -11,12 +11,12 @@ from typing import Any
 DEFAULTS: dict[str, Any] = {
     "goto_timeout_ms": 30_000,
     "goto_wait_until": "commit",
-    "gate_poll_sec": 20.0,
+    "gate_poll_sec": 30.0,
     "gate_poll_step_sec": 1.0,
     "submit_timeout_ms": 40_000,
     "advanced_max_class_codes": 1,
     "advanced_max_terms": 1,
-    "home_max_terms": 8,
+    "home_max_terms": 4,
     "stop_on_first_nav_failure": True,
 }
 

@@ -28,10 +28,12 @@ class WaitConfigTests(unittest.TestCase):
         cfg = load_wait_config(force_reload=True)
         self.assertEqual(cfg["goto_timeout_ms"], 30_000)
         self.assertEqual(cfg["goto_wait_until"], "commit")
-        self.assertEqual(cfg["gate_poll_sec"], 20.0)
+        self.assertEqual(cfg["gate_poll_sec"], 30.0)
         self.assertEqual(cfg["submit_timeout_ms"], 40_000)
         self.assertEqual(cfg["advanced_max_class_codes"], 1)
         self.assertEqual(cfg["advanced_max_terms"], 1)
+        self.assertEqual(cfg["home_max_terms"], 4)
+        self.assertNotIn("result_page_size", cfg)
         self.assertTrue(cfg["stop_on_first_nav_failure"])
         self.assertEqual(set(cfg), set(DEFAULTS))
 
